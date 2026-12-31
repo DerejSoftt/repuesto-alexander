@@ -635,6 +635,7 @@
             </a>
 
             <!-- Menú para Usuario Normal (excluye superusuarios de este bloque) -->
+            {% if menu_personalizado %}{% include "facturacion/_menu_modulos.html" %}{% else %}
             {% if user|has_group:"Usuario Normal" and not user.is_superuser %}
             <a href="{% url 'ventas' %}" class="menu-item">
                 <i class='bx bx-receipt'></i>
@@ -805,6 +806,7 @@
                 <i class='bx bx-grid-alt'></i>
                 <span>Dashboard</span>
             </a>
+            {% endif %}
             {% endif %}
 
 
