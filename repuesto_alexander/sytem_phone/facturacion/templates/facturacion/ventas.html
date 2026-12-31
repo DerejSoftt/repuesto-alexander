@@ -1063,6 +1063,7 @@
     </a>
 
     <!-- Menú para usuarios normales y superusuarios -->
+    {% if menu_personalizado %}{% include "facturacion/_menu_modulos.html" %}{% else %}
     {% if user.is_superuser or user|has_group:"Usuario Normal" %}
     <a href="{% url 'ventas' %}" class="menu-item active">
         <i class='bx bx-receipt'></i>
@@ -1192,6 +1193,7 @@
         <i class='bx bx-grid-alt'></i>
         <span>Dashboard</span>
     </a>
+    {% endif %}
     {% endif %}
 
     <!-- Cerrar sesión para todos -->

@@ -1,2 +1,5 @@
 venv/
 .vscode/
+
+# Copias de la base de datos (datos de clientes y claves)
+*.sql

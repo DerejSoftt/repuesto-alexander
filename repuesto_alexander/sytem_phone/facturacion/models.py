@@ -1,4 +1,6 @@
 from django.db import models
+from django.db.models.signals import pre_save
+import re
 from decimal import Decimal
 from django.utils import timezone
 import string
@@ -263,13 +265,15 @@ class EntradaProducto(models.Model):
         if self.costo and self.costo > Decimal('0'):
             # Calcular porcentaje minorista real
             if self.precio:
-                self.porcentaje_minorista = (
-                    (self.precio - self.costo) / self.costo * Decimal('100')).quantize(Decimal('0.01'))
+                self.porcentaje_minorista = min(
+                    (self.precio - self.costo) / self.costo * Decimal('100'),
+                    Decimal('999.99')).quantize(Decimal('0.01'))
 
             # Calcular porcentaje por mayor real
             if self.precio_por_mayor:
-                self.porcentaje_mayor = (
-                    (self.precio_por_mayor - self.costo) / self.costo * Decimal('100')).quantize(Decimal('0.01'))
+                self.porcentaje_mayor = min(
+                    (self.precio_por_mayor - self.costo) / self.costo * Decimal('100'),
+                    Decimal('999.99')).quantize(Decimal('0.01'))
 
         # Calcular precios con ITBIS
         if self.porcentaje_itbis:
@@ -1129,3 +1133,39 @@ class DetalleCuentaPorPagar(models.Model):
     @property
     def subtotal(self):
         return self.cantidad * self.costo_unitario
+
+
+# ----------------------------------------------------------------------------
+# Las pantallas insertan estos textos como HTML: se neutraliza lo que podría
+# ejecutarse como código, sin cambiar cómo se lee.
+# ----------------------------------------------------------------------------
+def texto_seguro(valor, es_nombre=False):
+    valor = valor.replace('<', '‹').replace('>', '›')
+    valor = re.sub(r'(?i)\b(on[a-z]+)(\s*)=', r'\1\2＝', valor)
+    if es_nombre:  # los nombres también van dentro de onclick="f('...')"
+        valor = valor.replace("'", '’').replace('"', '”')
+    return valor
+
+
+CAMPOS_TEXTO = {
+    Cliente: (['address', 'identification_number'],
+              ['full_name', 'primary_phone', 'secondary_phone']),
+    EntradaProducto: (['descripcion', 'compatibilidad', 'observaciones',
+                       'numero_factura', 'ncf'], []),
+    Proveedor: (['direccion', 'notas', 'rnc', 'telefono', 'ciudad'],
+                ['nombre_empresa', 'nombre_contacto']),
+    Venta: (['cliente_documento', 'motivo_anulacion'], ['cliente_nombre']),
+    CuentaPorPagar: (['descripcion', 'numero_factura', 'referencia_pago'], []),
+}
+
+
+def limpiar_textos(sender, instance, **kwargs):
+    normales, nombres = CAMPOS_TEXTO[sender]
+    for campo in normales + nombres:
+        valor = getattr(instance, campo, None)
+        if isinstance(valor, str):
+            setattr(instance, campo, texto_seguro(valor, campo in nombres))
+
+
+for _modelo in CAMPOS_TEXTO:
+    pre_save.connect(limpiar_textos, sender=_modelo)

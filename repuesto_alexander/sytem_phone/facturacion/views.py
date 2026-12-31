@@ -9,7 +9,7 @@ from django.http import JsonResponse
 from django.db import models
 from django.core.validators import ValidationError
 from django.db import transaction
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from django.utils.crypto import get_random_string
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -22,6 +22,9 @@ from datetime import date, timedelta
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth import authenticate, login
 from django.apps import apps
+from . import modulos as mod
+from .modulos import concedido
+from django.core.cache import cache
 import pytz
 from reportlab.lib.pagesizes import A4, portrait
 from reportlab.pdfgen import canvas
@@ -41,6 +44,7 @@ from django.urls import reverse
 # import time
 
 from django.db.models import Max
+from django.db.models import ProtectedError
 from django.db.models import Sum, Q, F, Avg, Count, ExpressionWrapper, DecimalField, Value
 from django.db.models.functions import Coalesce
 from django.db.models.functions import TruncDate, ExtractMonth
@@ -149,7 +153,7 @@ import json
 # ==============================Funciones de control de acceso=================================
 # ==============================================================================================
 def is_superuser_or_usuario_normal(user):
-    return user.is_superuser or user.groups.filter(name='Usuario Normal').exists()
+    return concedido(user) or user.is_superuser or user.groups.filter(name='Usuario Normal').exists()
 
 # ==============================================================================================
 # ==============================Funciones de control de acceso=================================
@@ -157,14 +161,14 @@ def is_superuser_or_usuario_normal(user):
 
 
 def is_superuser(user):
-    return user.is_superuser
+    return concedido(user) or user.is_superuser
 # ==============================================================================================
 # ==============================Funciones de control de acceso=================================
 # ==============================================================================================
 
 
 def is_superuser_or_almacen(user):
-    return user.is_superuser or user.groups.filter(name='Almacén').exists()
+    return concedido(user) or user.is_superuser or user.groups.filter(name='Almacén').exists()
 
 # ==============================================================================================
 # ==============================Funciones de control de acceso=================================
@@ -173,21 +177,77 @@ def is_superuser_or_almacen(user):
 
 def is_superuser_or_usuario_especial(user):
     """Usuario Especial: acceso a entrada (solo lectura), ventas y CxC sin descuento."""
-    return user.is_superuser or user.groups.filter(name='Usuario Especial').exists()
+    return concedido(user) or user.is_superuser or user.groups.filter(name='Usuario Especial').exists()
 
 
 def is_superuser_or_almacen_or_especial(user):
     """Permite acceso a la vista entrada a Almacén y Usuario Especial (con restricciones en template)."""
-    return user.is_superuser or user.groups.filter(name__in=['Almacén', 'Usuario Especial']).exists()
+    return concedido(user) or user.is_superuser or user.groups.filter(name__in=['Almacén', 'Usuario Especial']).exists()
 
 
 def is_superuser_or_normal_or_especial(user):
     """Permite acceso a ventas y CxC a Usuario Normal y Usuario Especial."""
-    return user.is_superuser or user.groups.filter(name__in=['Usuario Normal', 'Usuario Especial']).exists()
+    return concedido(user) or user.is_superuser or user.groups.filter(name__in=['Usuario Normal', 'Usuario Especial']).exists()
 
 # ==============================================================================================
 # ==============================Funciones de control de acceso=================================
 # ==============================================================================================
+
+
+def requiere(prueba):
+    """Para vistas y peticiones AJAX: responde 401/403 en vez de redirigir."""
+    def decorator(view_func):
+        @wraps(view_func)
+        def wrapper(request, *args, **kwargs):
+            if not request.user.is_authenticated:
+                mensaje, codigo = 'Debe iniciar sesión.', 401
+            elif not prueba(request.user):
+                mensaje, codigo = 'No tiene permiso para realizar esta acción.', 403
+            else:
+                return view_func(request, *args, **kwargs)
+            return JsonResponse(
+                {'success': False, 'message': mensaje, 'error': mensaje},
+                status=codigo)
+        return wrapper
+    return decorator
+
+
+def validar_descuento_cxc(user, cuenta, descuento):
+    """
+    Superusuario: sin límite. Usuario Normal: hasta 5% acumulado por cuenta.
+    Los demás: sin descuento. Devuelve el mensaje de error o None.
+    """
+    if descuento < 0:
+        return 'El descuento no puede ser negativo.'
+    if descuento == 0 or user.is_superuser:
+        return None
+    grupos = set(user.groups.values_list('name', flat=True))
+    if 'Usuario Normal' not in grupos or 'Usuario Especial' in grupos:
+        return 'No tiene permiso para aplicar descuentos.'
+    previo = cuenta.pagos.filter(anulado=False).aggregate(
+        t=Sum('descuento_monto'))['t'] or Decimal('0.00')
+    maximo = (cuenta.monto_total * Decimal('0.05')).quantize(Decimal('0.01'))
+    if previo + descuento > maximo + Decimal('0.01'):
+        return (f'Solo puede descontar hasta el 5% de la cuenta (RD${maximo}). '
+                f'Ya descontado: RD${previo}.')
+    return None
+
+
+def mover_stock(producto_id, delta, tipo, motivo, usuario=None, referencia=None):
+    """Suma o resta stock de forma atómica y lo deja en el historial."""
+    EntradaProducto.objects.filter(pk=producto_id).update(
+        cantidad=F('cantidad') + delta, fecha_actualizacion=timezone.now())
+    nueva = EntradaProducto.objects.values_list(
+        'cantidad', flat=True).get(pk=producto_id)
+    MovimientoStock.objects.create(
+        producto_id=producto_id, tipo_movimiento=tipo, cantidad=abs(delta),
+        cantidad_anterior=nueva - delta, cantidad_nueva=nueva,
+        motivo=motivo, usuario=usuario, referencia=referencia)
+    return nueva
+
+
+CLAVE_MINIMA = 6
+AVISO_CLAVE = f'La contraseña debe tener al menos {CLAVE_MINIMA} caracteres.'
 
 
 def check_module_access(module_name):
@@ -226,7 +286,18 @@ def index(request):
         username = request.POST.get('username')
         password = request.POST.get('password')
 
+        clave = f"login:{(username or '').strip().lower()}:{request.META.get('REMOTE_ADDR')}"
+        intentos = cache.get(clave, 0)
+        if intentos >= 5:
+            messages.error(
+                request, 'Demasiados intentos. Espere 5 minutos e intente de nuevo.')
+            return render(request, 'facturacion/index.html')
+
         user = authenticate(request, username=username, password=password)
+        if user is None:
+            cache.set(clave, intentos + 1, 300)
+        else:
+            cache.delete(clave)
 
         if user is not None:
             login(request, user)
@@ -457,6 +528,8 @@ def dashboard(request):
 # ==============================================================================================
 
 
+@login_required
+@requiere(is_superuser)
 def dashboard_data(request):
     try:
         # Zona horaria República Dominicana para mostrar horas en el dashboard
@@ -1101,6 +1174,8 @@ def dashboard_data_tradicional(request):
     return JsonResponse(data)
 
 
+@login_required
+@requiere(is_superuser)
 def movimientos_stock(request):
     """API para obtener movimientos de stock - INCLUYENDO VENTAS Y ENTRADAS"""
     try:
@@ -1144,7 +1219,8 @@ def movimientos_stock(request):
         # 2. OBTENER MOVIMIENTOS DE STOCK (AJUSTES, ETC.)
         # =============================================
         movimientos = MovimientoStock.objects.select_related(
-            'producto', 'usuario').order_by('-fecha_movimiento')
+            'producto', 'usuario').exclude(
+            tipo_movimiento='venta').order_by('-fecha_movimiento')
 
         # =============================================
         # 3. OBTENER VENTAS (DETALLES DE VENTA)
@@ -1424,6 +1500,8 @@ def movimientos_stock(request):
         return JsonResponse({'error': str(e)}, status=500)
 
 
+@login_required
+@requiere(is_superuser)
 def movimientos_stock_pdf(request):
     """Generar PDF de movimientos de stock - INCLUYENDO VENTAS"""
     try:
@@ -2163,6 +2241,7 @@ def generar_pdf_cuadre(request, cuadre_id):
 # ======================== VENTAS POR USUARIO  (OJO )===============================
 # ============================================================================================
 @login_required
+@requiere(is_superuser)
 def ventas_por_usuario(request):
     """
     Vista para obtener ventas agrupadas por usuario (AJAX)
@@ -2374,6 +2453,7 @@ def ventas_por_usuario(request):
 # ============================================================================================
 
 @login_required
+@requiere(is_superuser_or_normal_or_especial)
 def ventas_por_usuario_pdf(request):
     """
     Genera PDF con detalle de ventas y cobros por usuario.
@@ -3290,6 +3370,7 @@ def ventas_por_usuario_pdf(request):
 
 
 @login_required
+@requiere(is_superuser)
 def ventas_usuario_pdf(request, usuario_id):
     """
     Genera PDF con el detalle de ventas (incluyendo anuladas) y cobros realizados por un usuario específico.
@@ -3567,6 +3648,7 @@ def ventas_usuario_pdf(request, usuario_id):
 
 
 @login_required
+@requiere(is_superuser)
 def get_usuarios(request):
     """Obtener lista de usuarios para filtros"""
     try:
@@ -3949,6 +4031,7 @@ def inventario(request):
 # ================================================================================================
 
 
+@login_required
 def inventario_datos(request):
     try:
         productos = list(EntradaProducto.objects.all().values(
@@ -3974,6 +4057,9 @@ def inventario_datos(request):
                     settings.MEDIA_URL + producto['imagen'])
             else:
                 producto['imagen'] = None
+        if not is_superuser_or_almacen_or_especial(request.user):
+            for producto in productos:
+                producto.pop('costo', None)
         proveedores = list(Proveedor.objects.all().values())
         return JsonResponse({
             'productos': productos,
@@ -4246,6 +4332,7 @@ def safe_int(value, default=0):
 @require_POST
 @transaction.atomic
 @login_required
+@requiere(is_superuser_or_normal_or_especial)
 def procesar_venta(request):
     try:
         data = request.POST
@@ -4367,7 +4454,7 @@ def procesar_venta(request):
                 from .models import Cliente, CuentaPorCobrar
                 cliente = Cliente.objects.get(id=client_id, status=True)
 
-                cuentas_pendientes = CuentaPorCobrar.objects.filter(
+                cuentas_pendientes = CuentaPorCobrar.objects.select_for_update().filter(
                     cliente=cliente,
                     anulada=False,
                     eliminada=False
@@ -4407,6 +4494,13 @@ def procesar_venta(request):
         from .models import EntradaProducto
         productos_validados = []
 
+        # Bloquear los productos (en orden) hasta terminar la venta
+        ids = sorted({safe_int(i.get('id')) for i in sale_items})
+        bloqueados = {
+            p.id: p for p in EntradaProducto.objects.select_for_update()
+            .filter(id__in=ids, activo=True).order_by('pk')}
+        solicitado = {}
+
         for item in sale_items:
             try:
                 producto_id = item.get('id')
@@ -4422,15 +4516,26 @@ def procesar_venta(request):
                 if cantidad_solicitada <= 0:
                     return JsonResponse({'success': False, 'message': f'Cantidad inválida para {producto_nombre}'})
 
-                producto = EntradaProducto.objects.get(
-                    id=producto_id, activo=True)
+                producto = bloqueados.get(safe_int(producto_id))
+                if producto is None:
+                    raise EntradaProducto.DoesNotExist
+                solicitado[producto.id] = solicitado.get(
+                    producto.id, 0) + cantidad_solicitada
 
-                if safe_int(producto.cantidad) < cantidad_solicitada:
+                if safe_int(producto.cantidad) < solicitado[producto.id]:
                     nombre_producto = getattr(producto, 'descripcion', getattr(
                         producto, 'nombre', 'Producto Desconocido'))
                     return JsonResponse({
                         'success': False,
-                        'message': f'Stock insuficiente para {nombre_producto}. Disponible: {producto.cantidad}, Solicitado: {cantidad_solicitada}'
+                        'message': f'Stock insuficiente para {nombre_producto}. Disponible: {producto.cantidad}, Solicitado: {solicitado[producto.id]}'
+                    })
+
+                precios_validos = [p for p in (
+                    producto.precio_con_itbis, producto.precio_por_mayor_con_itbis) if p and p > 0]
+                if not any(abs(precio_unitario - p) <= Decimal('0.01') for p in precios_validos):
+                    return JsonResponse({
+                        'success': False,
+                        'message': f'El precio de {producto.descripcion} no coincide con el del inventario. Recargue la página de ventas; si no tiene precio, asígnelo en inventario.'
                     })
 
                 productos_validados.append({
@@ -4448,6 +4553,25 @@ def procesar_venta(request):
                 return JsonResponse({'success': False, 'message': f'Datos inválidos para producto: {item.get("name", "Desconocido")}. Error: {str(e)}'})
 
         print(f"Productos validados: {len(productos_validados)} items")
+
+        total_productos = sum(
+            i['precio_unitario'] * i['cantidad'] for i in productos_validados)
+        if abs(subtotal_sin_itbis + itbis_monto - total_productos) > Decimal('1.00'):
+            return JsonResponse({
+                'success': False,
+                'message': 'El total de la venta no coincide con los productos. Recargue la página de ventas.'
+            })
+
+        # El servidor calcula ITBIS y totales; no se confía en el navegador
+        centavo = Decimal('0.01')
+        itbis_porcentaje = Decimal('18.00')
+        bruto = total_productos.quantize(centavo, ROUND_HALF_UP)
+        subtotal_sin_itbis = (bruto / Decimal('1.18')
+                              ).quantize(centavo, ROUND_HALF_UP)
+        itbis_monto = bruto - subtotal_sin_itbis
+        discount_amount = (bruto * discount_percentage / Decimal('100')
+                           ).quantize(centavo, ROUND_HALF_UP)
+        total = total_a_pagar = bruto - discount_amount
 
         # ============================================
         # CREAR LA VENTA
@@ -4494,8 +4618,9 @@ def procesar_venta(request):
             if abs(calculated_subtotal - subtotal_item) > Decimal('0.01'):
                 subtotal_item = calculated_subtotal
 
-            producto.cantidad -= cantidad
-            producto.save(update_fields=['cantidad'])
+            producto.cantidad = mover_stock(
+                producto.id, -cantidad, 'venta',
+                f'Venta {venta.numero_factura}', user, venta.numero_factura)
 
             nombre_producto = getattr(producto, 'descripcion', getattr(
                 producto, 'nombre', 'Producto Desconocido'))
@@ -4896,6 +5021,7 @@ def comprobante_venta(request, venta_id):
 
 
 @login_required
+@requiere(is_superuser_or_normal_or_especial)
 def buscar_productos(request):
     query = request.GET.get('q', '').strip()
     if not query:
@@ -4960,6 +5086,7 @@ def listadecliente(request):
 
 
 @require_GET
+@login_required
 def obtener_clientes(request):
     try:
         # Obtener todos los clientes activos
@@ -5077,6 +5204,8 @@ def registrodecliente(request):
 
 @csrf_exempt
 @require_POST
+@login_required
+@requiere(is_superuser_or_normal_or_especial)
 def guardar_cliente(request):
     try:
         # Parsear los datos JSON recibidos
@@ -5137,6 +5266,8 @@ def guardar_cliente(request):
 
 
 @csrf_exempt
+@login_required
+@requiere(is_superuser_or_almacen_or_especial)
 def obtener_datos_entrada(request, entrada_id):
     """Obtiene datos de una entrada existente para autocompletar el formulario"""
     if request.method == 'GET':
@@ -5168,6 +5299,8 @@ def obtener_datos_entrada(request, entrada_id):
 
 # Vista para obtener productos disponibles (plantillas)
 @csrf_exempt
+@login_required
+@requiere(is_superuser_or_almacen_or_especial)
 def obtener_productos_disponibles(request):
     """Obtiene plantillas de productos para el dropdown"""
     try:
@@ -5196,6 +5329,8 @@ def obtener_productos_disponibles(request):
 
 # Vista para obtener datos de una plantilla
 @csrf_exempt
+@login_required
+@requiere(is_superuser_or_almacen_or_especial)
 def obtener_datos_plantilla(request, plantilla_id):
     """Obtiene datos de una plantilla para autocompletar campos"""
     if request.method == 'GET':
@@ -5226,6 +5361,8 @@ def obtener_datos_plantilla(request, plantilla_id):
 
 @csrf_exempt
 @require_POST
+@login_required
+@requiere(is_superuser_or_almacen_or_especial)
 def agregar_nuevo_producto(request):
     """Crea una nueva plantilla de producto con datos mínimos para el modal"""
     try:
@@ -5552,6 +5689,8 @@ def entrada(request):
 
 
 @csrf_exempt
+@login_required
+@requiere(is_superuser_or_almacen_or_especial)
 def buscar_productos_similares(request):
     """Busca productos similares para autocompletar"""
     if request.method == 'GET':
@@ -5814,6 +5953,7 @@ def eliminar_cuenta_pagada(request, cuenta_id):
 #                          ===== VISTA PARA LISTAR COMPROBANTES =====
 # =========================================================================================
 @login_required
+@requiere(is_superuser_or_normal_or_especial)
 def lista_comprobantes(request):
     comprobantes = ComprobantePago.objects.select_related(
         'pago', 'cuenta', 'cliente'
@@ -5915,7 +6055,8 @@ def cuentaporcobrar(request):
         fecha_pago__month=mes_actual,
         fecha_pago__year=año_actual,
         cuenta__anulada=False,
-        cuenta__eliminada=False
+        cuenta__eliminada=False,
+        anulado=False
     ).aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
 
     # Preparar datos para el template
@@ -6008,37 +6149,9 @@ def cuentaporcobrar(request):
     return render(request, "facturacion/cuentaporcobrar.html", context)
 
 
-def sincronizar_cuentas_ventas():
-    """
-    Sincroniza todas las cuentas por cobrar con sus ventas correspondientes.
-    Corrige inconsistencias después de devoluciones o pagos mal registrados.
-    """
-    cuentas = CuentaPorCobrar.objects.filter(anulada=False, eliminada=False)
-
-    for cuenta in cuentas:
-        if cuenta.venta:
-            cuenta.monto_total = cuenta.venta.total_a_pagar
-            saldo_pendiente = cuenta.monto_total - cuenta.monto_pagado
-
-            if saldo_pendiente <= 0:
-                cuenta.estado = 'pagada'
-                # ✅ CORRECCIÓN: ajustar monto_pagado si excede el total,
-                # evitando que quede registrado un pago mayor al total de la factura.
-                cuenta.monto_pagado = cuenta.monto_total
-            elif cuenta.monto_pagado > 0:
-                cuenta.estado = 'parcial'
-            else:
-                cuenta.estado = 'pendiente'
-
-            if cuenta.esta_vencida:
-                cuenta.estado = 'vencida'
-
-            cuenta.save()
-
-    return f"Sincronizadas {cuentas.count()} cuentas"
-
-
 @login_required
+@transaction.atomic
+@requiere(is_superuser_or_normal_or_especial)
 def registrar_pago(request):
     if request.method == 'POST':
         try:
@@ -6052,10 +6165,15 @@ def registrar_pago(request):
             referencia = data.get('referencia', '')
             observaciones = data.get('observaciones', '')
 
-            cuenta = get_object_or_404(CuentaPorCobrar, id=cuenta_id)
+            cuenta = get_object_or_404(
+                CuentaPorCobrar.objects.select_for_update(), id=cuenta_id)
 
             if cuenta.anulada:
                 return JsonResponse({'success': False, 'message': 'No se puede registrar pago en una cuenta anulada'})
+
+            error = validar_descuento_cxc(request.user, cuenta, descuento_monto)
+            if error:
+                return JsonResponse({'success': False, 'message': error}, status=403)
 
             monto_total_original = Decimal(
                 str(cuenta.monto_total)).quantize(Decimal('0.01'))
@@ -6182,7 +6300,7 @@ def registrar_pago(request):
             })
 
         except Exception as e:
-
+            transaction.set_rollback(True)
             return JsonResponse({
                 'success': False,
                 'message': f'Error al registrar pago: {str(e)}'
@@ -6193,6 +6311,7 @@ def registrar_pago(request):
 
 @require_GET
 @login_required
+@requiere(is_superuser_or_normal_or_especial)
 def generar_comprobante_pdf(request, comprobante_id):
     try:
         comprobante = get_object_or_404(ComprobantePago, id=comprobante_id)
@@ -6349,6 +6468,15 @@ def generar_comprobante_pdf(request, comprobante_id):
             f"Ref: {comprobante.numero_comprobante}", y_position, 8)
 
         # Finalizar el PDF
+        if comprobante.anulado:
+            p.saveState()
+            p.setFillColorRGB(0.85, 0, 0)
+            p.setFont("Helvetica-Bold", 90)
+            p.translate(width / 2, height / 2)
+            p.rotate(45)
+            p.drawCentredString(0, 0, "ANULADO")
+            p.restoreState()
+
         p.showPage()
         p.save()
 
@@ -6453,6 +6581,7 @@ def anular_cuenta(request, cuenta_id):
 
 
 @login_required
+@requiere(is_superuser_or_normal_or_especial)
 def detalle_cuenta(request, cuenta_id):
     cuenta = get_object_or_404(
         CuentaPorCobrar.objects.select_related('venta', 'cliente'),
@@ -6460,11 +6589,10 @@ def detalle_cuenta(request, cuenta_id):
     )
 
     pagos = PagoCuentaPorCobrar.objects.filter(
-        cuenta=cuenta).order_by('-fecha_pago')
+        cuenta=cuenta, anulado=False).order_by('-fecha_pago')
 
-    # CAMBIO: Usar total_a_pagar y total_con_interes
-    monto_original = cuenta.venta.total_a_pagar if cuenta.venta and cuenta.venta.total_a_pagar else cuenta.monto_total
-    monto_con_interes = cuenta.venta.total_con_interes if cuenta.venta and cuenta.venta.total_con_interes else monto_original
+    monto_original = cuenta.monto_total
+    monto_con_interes = monto_original
     saldo_pendiente = monto_con_interes - cuenta.monto_pagado
 
     data = {
@@ -6474,9 +6602,9 @@ def detalle_cuenta(request, cuenta_id):
         'telefono': cuenta.cliente.primary_phone or 'N/A',
         'productos': [
             {
-                'nombre': item.producto.nombre if hasattr(item, 'producto') else 'Servicio',
+                'nombre': item.producto.descripcion,
                 'cantidad': item.cantidad,
-                'precio': item.precio
+                'precio': float(item.precio_unitario)
             }
             for item in cuenta.venta.detalles.all()
         ] if cuenta.venta else [],
@@ -6507,6 +6635,7 @@ def detalle_cuenta(request, cuenta_id):
 
 @login_required
 @xframe_options_exempt
+@requiere(is_superuser_or_normal_or_especial)
 def generar_reporte_deudas_pdf(request):
     """
     Genera un reporte PDF de deudas por cliente
@@ -7013,7 +7142,7 @@ def generar_historial_cliente_pdf(request, client_id):
             ]))
             contenido.append(tabla_factura)
 
-            pagos = cuenta.pagos.all().order_by('-fecha_pago')
+            pagos = cuenta.pagos.filter(anulado=False).order_by('-fecha_pago')
             if pagos:
                 contenido.append(
                     Paragraph("<b>Pagos realizados:</b>", styles['Normal']))
@@ -7352,6 +7481,8 @@ def generar_reporte_vencidas_pdf(request):
 
 @login_required
 @require_POST
+@transaction.atomic
+@requiere(is_superuser_or_normal_or_especial)
 def aplicar_descuento_factura(request, cuenta_id):
     try:
         data = json.loads(request.body)
@@ -7361,7 +7492,8 @@ def aplicar_descuento_factura(request, cuenta_id):
             return JsonResponse({'success': False, 'message': 'El porcentaje debe estar entre 1 y 100'})
 
         cuenta = get_object_or_404(
-            CuentaPorCobrar, id=cuenta_id, anulada=False, eliminada=False)
+            CuentaPorCobrar.objects.select_for_update(),
+            id=cuenta_id, anulada=False, eliminada=False)
 
         if cuenta.estado == 'pagada':
             return JsonResponse({'success': False, 'message': 'Esta factura ya está pagada'})
@@ -7375,6 +7507,10 @@ def aplicar_descuento_factura(request, cuenta_id):
 
         if descuento <= 0:
             return JsonResponse({'success': False, 'message': 'El descuento no genera reducción significativa'})
+
+        error = validar_descuento_cxc(request.user, cuenta, descuento)
+        if error:
+            return JsonResponse({'success': False, 'message': error}, status=403)
 
         # --- NUEVO: Crear un registro de pago con descuento ---
         pago = PagoCuentaPorCobrar.objects.create(
@@ -7424,10 +7560,12 @@ def aplicar_descuento_factura(request, cuenta_id):
         })
 
     except Exception as e:
+        transaction.set_rollback(True)
         return JsonResponse({'success': False, 'message': f'Error: {str(e)}'})
 
 
 @login_required
+@requiere(is_superuser_or_normal_or_especial)
 def generar_historial_cliente_pdf(request, client_id):
     """
     Genera un PDF con el historial detallado de un cliente.
@@ -7602,7 +7740,7 @@ def generar_historial_cliente_pdf(request, client_id):
             ]))
             contenido.append(tabla_factura)
 
-            pagos = cuenta.pagos.all().order_by('-fecha_pago')
+            pagos = cuenta.pagos.filter(anulado=False).order_by('-fecha_pago')
             if pagos:
                 contenido.append(
                     Paragraph("<b>Pagos realizados:</b>", styles['Normal']))
@@ -7730,6 +7868,7 @@ def generar_historial_cliente_pdf(request, client_id):
 
 
 @login_required
+@requiere(is_superuser_or_normal_or_especial)
 def generar_reporte_vencidas_pdf(request):
     """
     Genera un PDF con todas las facturas vencidas, mostrando días de atraso.
@@ -7933,6 +8072,8 @@ def gestiondesuplidores(request):
     return render(request, "facturacion/gestiondesuplidores.html", context)
 
 
+@login_required
+@requiere(is_superuser_or_almacen_or_especial)
 def agregar_proveedor(request):
     if request.method == 'POST':
         try:
@@ -7961,6 +8102,7 @@ def agregar_proveedor(request):
 
 
 @csrf_exempt
+@login_required
 def editar_proveedor(request):
     if request.method == 'POST':
         # Verificar si el usuario es superusuario
@@ -8029,6 +8171,7 @@ def editar_proveedor(request):
 
 
 @require_POST
+@login_required
 def eliminar_proveedor(request):
     try:
         # Verificar si el usuario es superusuario
@@ -8039,6 +8182,11 @@ def eliminar_proveedor(request):
 
         proveedor = get_object_or_404(
             Proveedor, id=request.POST.get('supplierId'))
+        if (EntradaProducto.objects.filter(proveedor=proveedor).exists()
+                or CuentaPorPagar.objects.filter(proveedor=proveedor).exists()):
+            messages.error(
+                request, 'El suplidor tiene productos o cuentas registradas. Desactívelo en vez de eliminarlo.')
+            return redirect('gestiondesuplidores')
         proveedor.delete()
         messages.success(request, 'Proveedor eliminado exitosamente')
     except Exception as e:
@@ -8047,6 +8195,8 @@ def eliminar_proveedor(request):
     return redirect('gestiondesuplidores')
 
 
+@login_required
+@requiere(is_superuser_or_almacen_or_especial)
 def get_proveedor_data(request, id):
     proveedor = get_object_or_404(Proveedor, id=id)
     data = {
@@ -8800,8 +8950,9 @@ def reavastecer(request):
     return render(request, "facturacion/reavastecer.html", context)
 
 
-@csrf_exempt
 @require_POST
+@superuser_required
+@transaction.atomic
 def actualizar_stock(request):
     try:
         data = json.loads(request.body)
@@ -8821,26 +8972,11 @@ def actualizar_stock(request):
             return JsonResponse({'success': False, 'error': 'Cantidad inválida'})
 
         # Buscar y actualizar el producto
-        producto = EntradaProducto.objects.get(id=producto_id, activo=True)
-
-        # Guardar cantidad anterior para el movimiento de stock
-        cantidad_anterior = producto.cantidad
-
-        # Actualizar cantidad
-        producto.cantidad = nueva_cantidad
-        producto.save()
-
-        # Registrar movimiento de stock
-        MovimientoStock = apps.get_model('facturacion', 'MovimientoStock')
-        MovimientoStock.objects.create(
-            producto=producto,
-            tipo_movimiento='ajuste',
-            cantidad=abs(cantidad_anterior - nueva_cantidad),
-            cantidad_anterior=cantidad_anterior,
-            cantidad_nueva=nueva_cantidad,
-            motivo="Ajuste manual desde sistema de reabastecimiento",
-            usuario=request.user if request.user.is_authenticated else None
-        )
+        producto = EntradaProducto.objects.select_for_update().get(
+            id=producto_id, activo=True)
+        producto.cantidad = mover_stock(
+            producto.id, nueva_cantidad - producto.cantidad, 'ajuste',
+            'Ajuste manual desde sistema de reabastecimiento', request.user)
 
         return JsonResponse({
             'success': True,
@@ -9012,8 +9148,22 @@ def procesar_devolucion(request):
 
         producto.refresh_from_db()
 
-        # --- 2. CALCULAR MONTO DE DEVOLUCIÓN ---
-        monto_devolucion = cantidad_devolver * detalle.precio_unitario
+        MovimientoStock.objects.create(
+            producto=producto,
+            tipo_movimiento='devolucion',
+            cantidad=cantidad_devolver,
+            cantidad_anterior=producto.cantidad - cantidad_devolver,
+            cantidad_nueva=producto.cantidad,
+            motivo=f'Devolución de la factura {venta.numero_factura}',
+            usuario=request.user,
+            referencia=venta.numero_factura
+        )
+
+        # --- 2. GUARDAR LOS VALORES ANTES DE LA DEVOLUCIÓN ---
+        suma_lineas_antes = sum(
+            d.subtotal for d in DetalleVenta.objects.filter(venta=venta))
+        bruto_antes = venta.subtotal + venta.itbis_monto  # ITBIS incluido
+        total_antes = venta.total
 
         # --- 3. ACTUALIZAR DETALLE Y VENTA ---
 
@@ -9027,13 +9177,22 @@ def procesar_devolucion(request):
         # Recalcular totales de la venta
         detalles_restantes = DetalleVenta.objects.filter(venta=venta)
 
-        nuevo_subtotal = sum(d.subtotal for d in detalles_restantes)
+        # Los precios de las líneas YA incluyen ITBIS: no se vuelve a sumar.
+        # Se reduce la factura en la proporción devuelta, lo que respeta el
+        # descuento y las facturas antiguas cuyas líneas no suman el bruto.
+        suma_lineas = sum(d.subtotal for d in detalles_restantes)
+        proporcion = (suma_lineas / suma_lineas_antes
+                      if suma_lineas_antes else Decimal('0'))
+        centavo = Decimal('0.01')
 
-        venta.subtotal = nuevo_subtotal
-        venta.itbis_monto = nuevo_subtotal * \
-            (venta.itbis_porcentaje / Decimal('100'))
-        subtotal_con_itbis = venta.subtotal + venta.itbis_monto
-        venta.total = subtotal_con_itbis - venta.descuento_monto
+        bruto = (bruto_antes * proporcion).quantize(centavo, ROUND_HALF_UP)
+        venta.subtotal = (bruto / (1 + venta.itbis_porcentaje / Decimal('100'))
+                          ).quantize(centavo, ROUND_HALF_UP)
+        venta.itbis_monto = bruto - venta.subtotal
+        venta.descuento_monto = (venta.descuento_monto * proporcion
+                                 ).quantize(centavo, ROUND_HALF_UP)
+        venta.total = bruto - venta.descuento_monto
+        monto_devolucion = total_antes - venta.total
         venta.total_a_pagar = venta.total
         venta.save()
 
@@ -9122,6 +9281,7 @@ def procesar_devolucion(request):
 
     except Exception as e:
         traceback.print_exc()
+        transaction.set_rollback(True)
         return JsonResponse({'error': f'Error al procesar la devolución: {str(e)}'}, status=500)
 
 
@@ -9191,6 +9351,7 @@ def enviar_notificacion_devolucion(devolucion, venta, detalle, cantidad_devuelta
         logger.error(f"Error al enviar correo de devolución: {str(e)}")
 
 
+@login_required
 def generar_pdf_devolucion(request, devolucion_id):
     from io import BytesIO
     from django.http import HttpResponse
@@ -9392,6 +9553,9 @@ def roles(request):
         role_id = user_group.id if user_group else ''
 
         users_data.append({
+            'es_admin': user.is_superuser,
+            'modulos': ','.join(sorted(mod.modulos_de(user))),
+            'personalizado': mod.personalizado(user),
             'id': user.id,
             'username': user.username,
             'first_name': user.first_name,
@@ -9424,6 +9588,7 @@ def roles(request):
         'active_users': active_users,
         'inactive_users': inactive_users,
         'modulos_sistema': MODULOS_SISTEMA,
+        'modulos_usuario': mod.MODULOS,
     }
 
     # Manejar búsquedas y filtros
@@ -9558,6 +9723,8 @@ def roles(request):
                 messages.error(request, 'Ya existe un usuario con este email.')
             else:
                 try:
+                    if len(password) < CLAVE_MINIMA:
+                        raise ValueError(AVISO_CLAVE)
                     with transaction.atomic():
                         user = User.objects.create_user(
                             username=username,
@@ -9601,6 +9768,8 @@ def roles(request):
                         request, 'Ya existe otro usuario con este email.')
                 else:
                     try:
+                        if password and len(password) < CLAVE_MINIMA:
+                            raise ValueError(AVISO_CLAVE)
                         with transaction.atomic():
                             user.username = username
                             user.email = email
@@ -9613,7 +9782,9 @@ def roles(request):
 
                             user.save()
 
-                            # Actualizar el rol
+                            # Actualizar el rol; si cambia, valen los módulos del nuevo
+                            if str(role_id) not in {str(g.id) for g in user.groups.all()}:
+                                mod.restablecer(user)
                             user.groups.clear()
                             group = get_object_or_404(Group, id=role_id)
                             user.groups.add(group)
@@ -9625,6 +9796,18 @@ def roles(request):
                         messages.error(
                             request, f'Error al actualizar usuario: {str(e)}')
 
+        elif action == 'user_modules':
+            user = get_object_or_404(
+                User, id=request.POST.get('user_id'), is_superuser=False)
+            nombre = user.get_full_name() or user.username
+            if request.POST.get('restablecer'):
+                mod.restablecer(user)
+                messages.success(request, f'{nombre} vuelve a los módulos de su rol.')
+            else:
+                mod.asignar(user, request.POST.getlist('modulos'))
+                messages.success(request, f'Módulos de {nombre} actualizados.')
+            return redirect('roles')
+
         elif action == 'delete_user':
             user_id = request.POST.get('user_id')
             user = get_object_or_404(User, id=user_id)
@@ -9633,8 +9816,12 @@ def roles(request):
                 messages.error(
                     request, 'No puedes eliminar tu propio usuario.')
             else:
-                user.delete()
-                messages.success(request, 'Usuario eliminado exitosamente.')
+                try:
+                    user.delete()
+                    messages.success(request, 'Usuario eliminado exitosamente.')
+                except ProtectedError:
+                    messages.error(
+                        request, 'El usuario tiene ventas o cobros registrados. Desactívelo en vez de eliminarlo.')
                 return redirect('roles')
 
         elif action == 'export_roles_csv':
@@ -9767,6 +9954,8 @@ def anular(request):
     return render(request, "facturacion/anular.html")
 
 
+@login_required
+@requiere(is_superuser)
 def buscar_factura(request):
     """Busca una factura por su número para mostrar detalles antes de anular"""
     if request.method == 'POST':
@@ -9836,6 +10025,8 @@ def buscar_factura(request):
     return JsonResponse({'error': 'Método no permitido'}, status=405)
 
 
+@login_required
+@requiere(is_superuser)
 def anular_factura(request):
     """Anula una factura usando el número de factura (no el ID)"""
     if request.method == 'POST':
@@ -9863,12 +10054,22 @@ def anular_factura(request):
                         'error': 'Factura no encontrada o ya está anulada'
                     }, status=404)
 
+                cuenta = CuentaPorCobrar.objects.select_for_update().filter(
+                    venta=venta, anulada=False, eliminada=False).first()
+                if cuenta and PagoCuentaPorCobrar.objects.filter(
+                        cuenta=cuenta, anulado=False, monto__gt=0).exists():
+                    return JsonResponse({
+                        'error': 'La factura tiene pagos registrados. Anule primero los comprobantes de pago.'
+                    }, status=400)
+
                 # Anular la factura
                 venta.anulada = True
                 venta.motivo_anulacion = motivo
                 venta.fecha_anulacion = timezone.now()
                 venta.usuario_anulacion = request.user
                 venta.save()
+                if cuenta:
+                    cuenta.anular_cuenta()
 
                 # Restaurar el inventario
                 detalles = DetalleVenta.objects.filter(venta=venta)
@@ -9876,8 +10077,10 @@ def anular_factura(request):
 
                 for detalle in detalles:
                     if detalle.producto:
-                        detalle.producto.cantidad += detalle.cantidad
-                        detalle.producto.save()
+                        mover_stock(
+                            detalle.producto_id, detalle.cantidad, 'devolucion',
+                            f'Anulación de factura {numero_factura}',
+                            request.user, numero_factura)
                         productos_restaurados.append({
                             'producto': detalle.producto.descripcion,
                             'cantidad': detalle.cantidad
@@ -9907,6 +10110,7 @@ def reimprimir_factura(request):
 
 
 @login_required
+@requiere(is_superuser_or_normal_or_especial)
 def buscar_facturaR(request):
     # Esta vista busca una factura por su número y devuelve los datos en JSON
     numero_factura = request.GET.get('numero_factura')
@@ -9952,7 +10156,7 @@ def buscar_facturaR(request):
             'tipo_venta': venta.tipo_venta,
             'tipo_venta_display': venta.get_tipo_venta_display(),
             'metodo_pago': venta.metodo_pago,
-            'metodo_pago_display': venta.get_metodo_pago_display(),
+            'metodo_pago_display': 'Crédito' if venta.tipo_venta == 'credito' else venta.get_metodo_pago_display(),
             'total': float(venta.subtotal),
             'subtotal': float(venta.subtotal),
             'itbis_porcentaje': venta.itbis_porcentaje if hasattr(venta, 'itbis_porcentaje') else 18,
@@ -9976,8 +10180,8 @@ def buscar_facturaR(request):
         for detalle in detalles:
             datos_venta['detalles'].append({
                 'producto_codigo': detalle.producto.codigo_producto if detalle.producto and hasattr(detalle.producto, 'codigo_producto') else "N/A",
-                'producto_nombre': detalle.producto.nombre_producto if detalle.producto and hasattr(detalle.producto, 'nombre_producto') else "Producto",
-                'producto_descripcion': detalle.producto.descripcion if detalle.producto and hasattr(detalle.producto, 'descripcion') else "",
+                'producto_nombre': detalle.producto.descripcion if detalle.producto else "Producto",
+                'producto_descripcion': "",
                 'cantidad': detalle.cantidad,
                 'precio_unitario': float(detalle.precio_unitario),
                 'subtotal': float(detalle.subtotal)
@@ -9997,6 +10201,8 @@ def buscar_facturaR(request):
         return JsonResponse({'error': f'Error interno del servidor: {str(e)}'}, status=500)
 
 
+@login_required
+@requiere(is_superuser_or_normal_or_especial)
 def ultima_factura(request):
     # Esta vista devuelve la última factura según el tipo (crédito/contado)
     tipo_venta = request.GET.get('tipo_venta')
@@ -10024,6 +10230,8 @@ def ultima_factura(request):
         return JsonResponse({'error': str(e)}, status=500)
 
 
+@login_required
+@requiere(is_superuser)
 def buscar_comprobante(request):
     if request.method == 'POST':
         try:
@@ -10057,7 +10265,7 @@ def buscar_comprobante(request):
                 return JsonResponse({'error': 'No se encontró la cuenta asociada'}, status=400)
 
             # Calcular el saldo antes del pago
-            saldo_antes_pago = cuenta.saldo_pendiente + pago.monto
+            saldo_antes_pago = cuenta.saldo_pendiente + pago.monto + pago.descuento_monto
 
             # Calcular el saldo después del pago
             saldo_despues_pago = cuenta.saldo_pendiente
@@ -10068,10 +10276,10 @@ def buscar_comprobante(request):
                 'fecha_emision': comprobante.fecha_emision.strftime('%Y-%m-%d %H:%M:%S'),
                 'tipo_comprobante': comprobante.tipo_comprobante,
                 'tipo_comprobante_display': comprobante.get_tipo_comprobante_display(),
-                'cliente_nombre': comprobante.cliente.nombres if hasattr(comprobante.cliente, 'nombres') else "Cliente",
-                'cliente_documento': comprobante.cliente.cedula if hasattr(comprobante.cliente, 'cedula') else "N/A",
-                'cliente_telefono': comprobante.cliente.telefono if hasattr(comprobante.cliente, 'telefono') else None,
-                'cliente_direccion': comprobante.cliente.direccion if hasattr(comprobante.cliente, 'direccion') else None,
+                'cliente_nombre': comprobante.cliente.full_name,
+                'cliente_documento': comprobante.cliente.identification_number,
+                'cliente_telefono': comprobante.cliente.primary_phone or 'N/A',
+                'cliente_direccion': comprobante.cliente.address or 'N/A',
                 'monto_pago': float(pago.monto),
                 'fecha_pago': pago.fecha_pago.strftime('%Y-%m-%d %H:%M:%S'),
                 'metodo_pago': pago.metodo_pago,
@@ -10098,6 +10306,8 @@ def buscar_comprobante(request):
     return JsonResponse({'error': 'Método no permitido'}, status=405)
 
 
+@login_required
+@requiere(is_superuser)
 def anular_comprobante_action(request):
     if request.method != 'POST':
         return JsonResponse({'error': 'Método no permitido'}, status=405)
@@ -10127,8 +10337,13 @@ def anular_comprobante_action(request):
 
         # Iniciar transacción para asegurar la consistencia de datos
         with transaction.atomic():
+            pago = PagoCuentaPorCobrar.objects.select_for_update().get(pk=pago.pk)
+            if pago.anulado:
+                return JsonResponse({'error': 'El pago ya está anulado'}, status=400)
+            cuenta = CuentaPorCobrar.objects.select_for_update().get(pk=cuenta.pk)
+
             # Revertir el pago en la cuenta por cobrar
-            cuenta.monto_pagado -= pago.monto
+            cuenta.monto_pagado -= pago.monto + (pago.descuento_monto or Decimal('0'))
             # Aumentar el saldo pendiente
             cuenta.save()
 
@@ -10172,6 +10387,8 @@ def anular_comprobante_action(request):
         return JsonResponse({'error': f'Error al anular el comprobante: {str(e)}'}, status=500)
 
 
+@login_required
+@requiere(is_superuser)
 def ultimo_comprobante(request):
     # Esta vista devuelve el último comprobante emitido
     try:
@@ -10305,10 +10522,12 @@ def obtener_productoscotizacion(request):
         )
 
 
+@login_required
 def obtener_productoscotizacion(request):
     productos = EntradaProducto.objects.filter(activo=True).values(
         'id', 'codigo_producto', 'descripcion', 'marca', 'compatibilidad',
-        'color', 'cantidad', 'costo', 'precio', 'precio_por_mayor', 'imagen'
+        'color', 'cantidad', 'costo', 'precio', 'precio_por_mayor', 'imagen',
+        'precio_con_itbis', 'precio_por_mayor_con_itbis'
     )
     for producto in productos:
         if producto['imagen']:
@@ -10316,31 +10535,36 @@ def obtener_productoscotizacion(request):
                 settings.MEDIA_URL + producto['imagen'])
         else:
             producto['imagen_url'] = None
+        if not is_superuser_or_almacen_or_especial(request.user):
+            producto.pop('costo', None)
     return JsonResponse(list(productos), safe=False)
 
 
+@login_required
 def generar_factura(request):
     try:
         # Obtener datos de la cotización
+        datos = request.POST if request.method == 'POST' else request.GET
         producto_ids = []
         i = 0
-        while f'producto_{i}_id' in request.GET:
-            producto_id = request.GET.get(f'producto_{i}_id')
+        while f'producto_{i}_id' in datos:
+            producto_id = datos.get(f'producto_{i}_id')
             if producto_id:
                 producto_ids.append(producto_id)
             i += 1
 
         productos_seleccionados = []
-        subtotal = 0
+        subtotal = 0  # suma de importes con ITBIS
 
         # Procesar productos seleccionados
         for i, producto_id in enumerate(producto_ids):
             try:
                 producto = EntradaProducto.objects.get(
                     id=producto_id, activo=True)
-                cantidad = int(request.GET.get(f'producto_{i}_cantidad', 1))
-                precio = float(request.GET.get(
-                    f'producto_{i}_precio', producto.precio))
+                cantidad = int(datos.get(f'producto_{i}_cantidad', 1))
+                # Precio con ITBIS incluido, igual que en la facturación
+                precio = float(datos.get(
+                    f'producto_{i}_precio', producto.precio_con_itbis or 0))
 
                 marca_display = producto.get_marca_display() if hasattr(
                     producto, 'get_marca_display') else producto.marca
@@ -10378,18 +10602,19 @@ def generar_factura(request):
             return HttpResponse("Error: No se encontraron productos para generar la factura", status=400)
 
         # Calcular totales
-        itbis = subtotal * 0.18
-        total = subtotal + itbis
+        total = round(subtotal, 2)
+        subtotal = round(total / 1.18, 2)
+        itbis = round(total - subtotal, 2)
 
         # Preparar datos para la factura
         factura_data = {
             'productos': productos_seleccionados,
-            'cliente_nombre': request.GET.get('cliente_nombre', 'Cliente General'),
-            'cliente_telefono': request.GET.get('cliente_telefono', 'N/A'),
-            'cliente_rnc': request.GET.get('cliente_rnc', 'N/A'),
-            'fecha': request.GET.get('fecha', '2024-01-01'),
-            'factura_numero': request.GET.get('factura_numero', 'F' + str(random.randint(100000, 999999))),
-            'vendedor': request.GET.get('vendedor', 'Sistema'),
+            'cliente_nombre': datos.get('cliente_nombre', 'Cliente General'),
+            'cliente_telefono': datos.get('cliente_telefono', 'N/A'),
+            'cliente_rnc': datos.get('cliente_rnc', 'N/A'),
+            'fecha': datos.get('fecha', '2024-01-01'),
+            'factura_numero': datos.get('factura_numero', 'F' + str(random.randint(100000, 999999))),
+            'vendedor': datos.get('vendedor', 'Sistema'),
             'subtotal': subtotal,
             'itbis': itbis,
             'total': total,
@@ -10412,6 +10637,7 @@ def generar_factura(request):
         )
 
 
+@login_required
 def ver_factura(request):
     # Obtener los datos de la factura de la sesión
     factura_data = request.session.get('factura_data')
@@ -10431,6 +10657,8 @@ def compras(request):
 
 
 @require_GET
+@login_required
+@requiere(is_superuser_or_almacen_or_especial)
 def buscar_productos_cuentas_pagar(request):
     query = request.GET.get('q', '')
     productos = EntradaProducto.objects.filter(
@@ -10465,6 +10693,9 @@ def buscar_productos_cuentas_pagar(request):
 
 @require_POST
 @csrf_exempt
+@login_required
+@transaction.atomic
+@requiere(is_superuser_or_almacen_or_especial)
 def guardar_cuenta_por_pagar(request):
     try:
         data = json.loads(request.body)
@@ -10509,16 +10740,19 @@ def guardar_cuenta_por_pagar(request):
         })
 
     except Proveedor.DoesNotExist:
+        transaction.set_rollback(True)
         return JsonResponse({
             'success': False,
             'message': 'El proveedor seleccionado no existe'
         })
     except EntradaProducto.DoesNotExist:
+        transaction.set_rollback(True)
         return JsonResponse({
             'success': False,
             'message': 'Uno de los productos seleccionados no existe'
         })
     except Exception as e:
+        transaction.set_rollback(True)
         return JsonResponse({
             'success': False,
             'message': f'Error al guardar: {str(e)}'
@@ -10533,6 +10767,8 @@ def cuentaporpagar(request):
 
 @csrf_exempt
 @require_http_methods(["GET"])
+@login_required
+@requiere(is_superuser_or_normal_or_especial)
 def cuentas_por_pagar_datos(request):
     """Obtener todas las cuentas por pagar para la gestión"""
     try:
@@ -10586,6 +10822,8 @@ def cuentas_por_pagar_datos(request):
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@login_required
+@requiere(is_superuser_or_normal_or_especial)
 def procesar_pago_cuenta(request, cuenta_id):
     """Procesar el pago de una cuenta por pagar"""
     try:
@@ -10613,6 +10851,8 @@ def procesar_pago_cuenta(request, cuenta_id):
 
 @csrf_exempt
 @require_http_methods(["GET"])
+@login_required
+@requiere(is_superuser_or_normal_or_especial)
 def obtener_detalle_cuenta(request, cuenta_id):
     """Obtener detalle completo de una cuenta por pagar"""
     try:
@@ -10715,6 +10955,8 @@ def obtener_detalle_cuenta(request, cuenta_id):
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@login_required
+@requiere(is_superuser_or_normal_or_especial)
 def actualizar_cuenta_por_pagar(request, cuenta_id):
     """Actualizar una cuenta por pagar"""
     try:
@@ -10726,10 +10968,11 @@ def actualizar_cuenta_por_pagar(request, cuenta_id):
             'numero_factura', cuenta.numero_factura)
 
         if data.get('fecha_factura'):
-            cuenta.fecha_entrada = data['fecha_factura']
+            cuenta.fecha_entrada = date.fromisoformat(data['fecha_factura'])
 
         if data.get('fecha_vencimiento'):
-            cuenta.fecha_vencimiento = data['fecha_vencimiento']
+            cuenta.fecha_vencimiento = date.fromisoformat(
+                data['fecha_vencimiento'])
 
         cuenta.condicion = data.get('condicion', cuenta.condicion)
         cuenta.descripcion = data.get('notas', cuenta.descripcion)
@@ -10748,6 +10991,8 @@ def actualizar_cuenta_por_pagar(request, cuenta_id):
 
 @csrf_exempt
 @require_http_methods(["POST"])
+@login_required
+@requiere(is_superuser_or_normal_or_especial)
 def eliminar_cuenta_por_pagar(request, cuenta_id):
     """Eliminar una cuenta por pagar"""
     try:
@@ -10775,6 +11020,8 @@ def eliminar_cuenta_por_pagar(request, cuenta_id):
 
 @csrf_exempt
 @require_http_methods(["GET"])
+@login_required
+@requiere(is_superuser_or_normal_or_especial)
 def generar_factura_pago(request, cuenta_id):
     """Generar factura de pago"""
     try:
@@ -10807,6 +11054,8 @@ def generar_factura_pago(request, cuenta_id):
 # facturacion/views.py - Vista corregida para generar_factura_pdf
 @csrf_exempt
 @require_http_methods(["GET"])
+@login_required
+@requiere(is_superuser_or_normal_or_especial)
 def generar_factura_pdf(request, cuenta_id):
     """Generar PDF real de factura"""
     try:
@@ -10857,12 +11106,10 @@ def generar_factura_pdf(request, cuenta_id):
 
         # Información de la empresa
         empresa_data = [
-            ["AGROINVENTARIO", ""],
-            ["Sistema de Fertilizantes", ""],
-            ["RNC: 1-23-45678-9", f"Factura: {cuenta.numero_factura}"],
-            ["Tel: 809-555-5555",
-                f"Fecha: {datetime.now().strftime('%d/%m/%Y')}"],
-            ["Santo Domingo, República Dominicana", ""]
+            ["REPUESTO SUPER BESTIA", ""],
+            ["RNC: 1-32-46100-2", f"Factura: {cuenta.numero_factura}"],
+            ["Tel: (849) 353-5344",
+                f"Fecha: {datetime.now().strftime('%d/%m/%Y')}"]
         ]
 
         empresa_table = Table(empresa_data, colWidths=[3.5*inch, 3.5*inch])
@@ -10950,20 +11197,14 @@ def generar_factura_pdf(request, cuenta_id):
         elements.append(Spacer(1, 20))
 
         # Totales - CORRECCIÓN: Usar float para cálculos
-        itbis = total_general * 0.18  # 18% ITBIS
-        total_con_itbis = total_general + itbis
-
         total_data = [
-            ["Subtotal:", f"RD$ {total_general:.2f}"],
-            ["ITBIS (18%):", f"RD$ {itbis:.2f}"],
-            ["TOTAL:", f"RD$ {total_con_itbis:.2f}"]
+            ["TOTAL:", f"RD$ {total_general:.2f}"]
         ]
 
         total_table = Table(total_data, colWidths=[1.5*inch, 1.5*inch])
         total_table.setStyle(TableStyle([
-            ('FONT', (0, 0), (-1, -1), 'Helvetica-Bold', 12),
+            ('FONT', (0, 0), (-1, -1), 'Helvetica-Bold', 14),
             ('ALIGN', (0, 0), (-1, -1), 'RIGHT'),
-            ('FONT', (-1, -1), (-1, -1), 'Helvetica-Bold', 14),
         ]))
         elements.append(total_table)
         elements.append(Spacer(1, 30))
@@ -10999,6 +11240,7 @@ def generar_factura_pdf(request, cuenta_id):
 
 # revisar Ojo
 @login_required
+@requiere(is_superuser)
 def reportes(request):
     # Fechas por defecto (últimos 30 días)
     fecha_hasta = timezone.now()
@@ -11223,6 +11465,7 @@ def reportes(request):
 
 
 @login_required
+@requiere(is_superuser)
 def reporte_detallado_vendedor(request, vendedor_id):
     """Reporte detallado de un vendedor específico"""
     fecha_hasta = timezone.now()
@@ -11314,6 +11557,7 @@ def reporte_detallado_vendedor(request, vendedor_id):
 
 
 @login_required
+@requiere(is_superuser)
 def exportar_reporte_csv(request):
     """Exportar reporte a CSV"""
     import csv
@@ -11325,12 +11569,10 @@ def exportar_reporte_csv(request):
     vendedor_id = request.GET.get('vendedor')
     tipo_venta = request.GET.get('tipo_venta')  # Nuevo filtro
 
-    fecha_desde = datetime.strptime(
-        fecha_desde_str, '%Y-%m-%d') if fecha_desde_str else timezone.now() - timedelta(days=30)
-    fecha_desde = timezone.make_aware(fecha_desde)
-    fecha_hasta = datetime.strptime(
-        fecha_hasta_str, '%Y-%m-%d') if fecha_hasta_str else timezone.now()
-    fecha_hasta = timezone.make_aware(fecha_hasta)
+    fecha_desde = timezone.make_aware(datetime.strptime(
+        fecha_desde_str, '%Y-%m-%d')) if fecha_desde_str else timezone.now() - timedelta(days=30)
+    fecha_hasta = timezone.make_aware(datetime.strptime(
+        fecha_hasta_str, '%Y-%m-%d')) if fecha_hasta_str else timezone.now()
     fecha_hasta = fecha_hasta.replace(hour=23, minute=59, second=59)
 
     # Filtrar ventas
@@ -11382,6 +11624,7 @@ def exportar_reporte_csv(request):
 
 
 @login_required
+@requiere(is_superuser)
 def exportar_reporte_pdf(request):
     """Exportar reporte a PDF"""
     # Importar los modelos necesarios

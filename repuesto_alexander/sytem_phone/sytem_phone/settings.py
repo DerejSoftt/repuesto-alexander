@@ -58,11 +58,15 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
+    'facturacion.modulos.ModulosPorUsuarioMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 
 STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
+
+# Activar en el servidor (con HTTPS funcionando): COOKIES_SEGURAS=True en .env
+SESSION_COOKIE_SECURE = CSRF_COOKIE_SECURE = os.getenv('COOKIES_SEGURAS') == 'True'
 
 ROOT_URLCONF = 'sytem_phone.urls'
 
@@ -75,6 +79,7 @@ TEMPLATES = [
             'context_processors': [
                 'django.template.context_processors.request',
                 'django.contrib.auth.context_processors.auth',
+                'facturacion.modulos.menu_usuario',
                 'django.contrib.messages.context_processors.messages',
             ],
         },

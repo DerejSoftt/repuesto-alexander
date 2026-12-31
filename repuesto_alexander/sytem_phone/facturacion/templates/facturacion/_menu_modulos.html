@@ -1,0 +1,6 @@
+{% for codigo, nombre, ruta, icono in menu_modulos %}
+<a href="{% url ruta %}" class="menu-item{% if request.resolver_match.url_name == ruta %} active{% endif %}">
+    <i class='bx {{ icono }}'></i>
+    <span>{{ nombre }}</span>
+</a>
+{% endfor %}

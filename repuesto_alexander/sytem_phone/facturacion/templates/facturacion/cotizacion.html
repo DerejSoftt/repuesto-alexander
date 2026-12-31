@@ -720,6 +720,25 @@
             font-weight: bold;
             cursor: pointer;
         }
+        /* Impresión de varias páginas: sin esto el contenido se corta en la primera hoja */
+        @media print {
+            html, body {
+                height: auto !important;
+                overflow: visible !important;
+                display: block !important;
+            }
+            .main-content, .container, .content-container, .table-container,
+            .invoice-container, .content-wrapper {
+                height: auto !important;
+                min-height: 0 !important;
+                max-height: none !important;
+                overflow: visible !important;
+                page-break-inside: auto !important;
+                break-inside: auto !important;
+            }
+            thead { display: table-header-group; }
+            tr { page-break-inside: avoid; break-inside: avoid; }
+        }
     </style>
 </head>
 <body>
@@ -747,7 +766,8 @@
     </a>
 
     <!-- Menú para Usuario Normal (excluye superusuarios de este bloque) -->
-    {% if user|has_group:"Usuario Normal" and not user.is_superuser %}
+    {% if menu_personalizado %}{% include "facturacion/_menu_modulos.html" %}{% else %}
+            {% if user|has_group:"Usuario Normal" and not user.is_superuser %}
     <a href="{% url 'ventas' %}" class="menu-item">
         <i class='bx bx-receipt'></i>
         <span>Facturación</span>
@@ -918,6 +938,7 @@
         <span>Dashboard</span>
     </a>
     {% endif %}
+            {% endif %}
 
     <!-- Cerrar sesión para todos -->
     <a href="{% url 'logout' %}" class="menu-item">
@@ -1042,7 +1063,7 @@
                         <i class='bx bx-trash'></i>
                         Limpiar
                     </button>
-                    <button class="btn btn-success" onclick="generarFacturaAlternativa()">
+                    <button class="btn btn-success" onclick="generarFactura()">
                         <i class='bx bx-file'></i>
                         Generar Factura
                     </button>
@@ -1113,6 +1134,13 @@
 
         function priceWithItbis(amount) {
             return Number(amount || 0) * (1 + ITBIS_RATE);
+        }
+
+        // Mismo precio (con ITBIS) que usa la pantalla de ventas
+        function salePrice(product, type) {
+            const mayor = type === 'mayor';
+            const conItbis = Number(mayor ? product.precio_por_mayor_con_itbis : product.precio_con_itbis);
+            return conItbis || priceWithItbis(mayor ? product.precio_por_mayor : product.precio);
         }
 
         // Función para cargar los productos desde Django
@@ -1245,12 +1273,12 @@
                     <div class="product-prices">
                         <div>
                             <div class="price-label">Unitario</div>
-                            <div class="price-value">${formatCurrency(priceWithItbis(product.precio))}</div>
+                            <div class="price-value">${formatCurrency(salePrice(product, 'unitario'))}</div>
                         </div>
                         ${product.precio_por_mayor ? `
                         <div style="margin-top: 5px;">
                             <div class="price-label">Por Mayor</div>
-                            <div class="price-value">${formatCurrency(priceWithItbis(product.precio_por_mayor))}</div>
+                            <div class="price-value">${formatCurrency(salePrice(product, 'mayor'))}</div>
                         </div>
                         ` : ''}
                     </div>
@@ -1309,7 +1337,7 @@
                         <h3>Precio Unitario</h3>
                         <p>Precio de venta al detalle</p>
                     </div>
-                    <div class="price-option-value">${formatCurrency(priceWithItbis(currentProduct.precio))}</div>
+                    <div class="price-option-value">${formatCurrency(salePrice(currentProduct, 'unitario'))}</div>
                 </div>
             `;
             if (currentProduct.precio_por_mayor) {
@@ -1319,7 +1347,7 @@
                             <h3>Precio Por Mayor</h3>
                             <p>Precio de venta al por mayor</p>
                         </div>
-                        <div class="price-option-value">${formatCurrency(priceWithItbis(currentProduct.precio_por_mayor))}</div>
+                        <div class="price-option-value">${formatCurrency(salePrice(currentProduct, 'mayor'))}</div>
                     </div>
                 `;
             }
@@ -1358,17 +1386,14 @@
                 toastr.warning('La cantidad debe ser mayor a 0');
                 return;
             }
-            const price = selectedPriceType === 'unitario' ? currentProduct.precio : currentProduct.precio_por_mayor;
+            const price = salePrice(currentProduct, selectedPriceType);
             const priceLabel = selectedPriceType === 'unitario' ? 'Unitario' : 'Por Mayor';
-            const priceWithTax = priceWithItbis(price);
             selectedProducts.push({
                 ...currentProduct,
                 selectedPrice: price,
-                selectedPriceWithItbis: priceWithTax,
                 priceType: priceLabel,
                 quantity: quantity,
-                subtotal: price * quantity,
-                subtotalWithItbis: priceWithTax * quantity
+                subtotal: price * quantity
             });
             renderSelectedProducts();
             calculateTotals();
@@ -1396,9 +1421,9 @@
                     <td>${product.descripcion}</td>
                     <td>${getBrandName(product.marca)}</td>
                     <td><span style="background: #667eea; color: white; padding: 4px 8px; border-radius: 4px; font-size: 0.8rem;">${product.priceType}</span></td>
-                    <td class="currency">${formatCurrency(product.selectedPriceWithItbis ?? priceWithItbis(product.selectedPrice))}</td>
+                    <td class="currency">${formatCurrency(product.selectedPrice)}</td>
                     <td><strong>${product.quantity}</strong></td>
-                    <td class="currency">${formatCurrency(product.subtotalWithItbis ?? priceWithItbis(product.subtotal))}</td>
+                    <td class="currency">${formatCurrency(product.subtotal)}</td>
                     <td>
                         <button class="btn btn-danger" onclick="removeProduct(${index})">
                             <i class='bx bx-trash'></i>
@@ -1418,9 +1443,10 @@
 
         // Calcular totales
         function calculateTotals() {
-            const subtotal = selectedProducts.reduce((sum, product) => sum + product.subtotal, 0);
-            const itbis = subtotal * 0.18;
-            const total = subtotal + itbis;
+            // Los precios ya incluyen ITBIS
+            const total = selectedProducts.reduce((sum, product) => sum + product.subtotal, 0);
+            const subtotal = total / (1 + ITBIS_RATE);
+            const itbis = total - subtotal;
             document.getElementById('subtotalAmount').textContent = `RD$ ${subtotal.toLocaleString('es-DO', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
             document.getElementById('itbisAmount').textContent = `RD$ ${itbis.toLocaleString('es-DO', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
             document.getElementById('totalAmount').textContent = `RD$ ${total.toLocaleString('es-DO', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
@@ -1485,7 +1511,7 @@
 
             // Crear formulario temporal para enviar datos
             const form = document.createElement('form');
-            form.method = 'GET';
+            form.method = 'POST';
             form.action = '/generar-factura/';
             // Agregar parámetros
             const addParam = (name, value) => {
@@ -1495,6 +1521,7 @@
                 input.value = value;
                 form.appendChild(input);
             };
+            addParam('csrfmiddlewaretoken', '{{ csrf_token }}');
             addParam('cliente_nombre', clientName);
             addParam('cliente_telefono', document.getElementById('clientPhone').value);
             addParam('cliente_rnc', document.getElementById('clientEmail').value);

@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Reporte de {{ vendedor_nombre }}</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 24px; color: #222; }
+        h1 { margin-bottom: 4px; }
+        .resumen { display: flex; flex-wrap: wrap; gap: 12px; margin: 16px 0; }
+        .resumen div { border: 1px solid #ddd; border-radius: 6px; padding: 10px 16px; }
+        .resumen strong { display: block; font-size: 1.2rem; }
+        table { width: 100%; border-collapse: collapse; margin: 8px 0 24px; }
+        th, td { border-bottom: 1px solid #ddd; padding: 6px 8px; text-align: left; }
+        td.num, th.num { text-align: right; }
+        @media print { .no-print { display: none; } }
+    </style>
+</head>
+<body>
+    <p class="no-print"><a href="{% url 'reportes' %}">&larr; Volver a reportes</a></p>
+    <h1>{{ vendedor_nombre }}</h1>
+
+    <form method="get" class="no-print">
+        Desde <input type="date" name="fecha_desde" value="{{ fecha_desde }}">
+        hasta <input type="date" name="fecha_hasta" value="{{ fecha_hasta }}">
+        <button type="submit">Filtrar</button>
+    </form>
+
+    <div class="resumen">
+        <div>Total vendido<strong>RD${{ total_vendido|floatformat:2 }}</strong></div>
+        <div>Ventas<strong>{{ cantidad_ventas }}</strong></div>
+        <div>Ticket promedio<strong>RD${{ ticket_promedio|floatformat:2 }}</strong></div>
+        <div>Contado ({{ ventas_contado }})<strong>RD${{ monto_contado|floatformat:2 }}</strong></div>
+        <div>Crédito ({{ ventas_credito }})<strong>RD${{ monto_credito|floatformat:2 }}</strong></div>
+    </div>
+
+    <h2>Facturas</h2>
+    <table>
+        <tr><th>Fecha</th><th>Factura</th><th>Cliente</th><th>Tipo</th><th class="num">Total</th></tr>
+        {% for v in ventas %}
+        <tr>
+            <td>{{ v.fecha_venta|date:"d/m/Y" }}</td>
+            <td>{{ v.numero_factura }}</td>
+            <td>{% if v.cliente_nombre %}{{ v.cliente_nombre }}{% elif v.cliente %}{{ v.cliente.full_name }}{% else %}(sin nombre){% endif %}</td>
+            <td>{{ v.get_tipo_venta_display }}</td>
+            <td class="num">RD${{ v.total|floatformat:2 }}</td>
+        </tr>
+        {% empty %}
+        <tr><td colspan="5">No hay ventas en este período.</td></tr>
+        {% endfor %}
+    </table>
+
+    <h2>Clientes</h2>
+    <table>
+        <tr><th>Cliente</th><th class="num">Compras</th><th class="num">Total</th></tr>
+        {% for c in ventas_por_cliente %}
+        <tr>
+            <td>{{ c.cliente_nombre|default:"(sin nombre)" }}</td>
+            <td class="num">{{ c.cantidad_compras }}</td>
+            <td class="num">RD${{ c.total_cliente|floatformat:2 }}</td>
+        </tr>
+        {% endfor %}
+    </table>
+</body>
+</html>
